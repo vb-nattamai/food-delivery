@@ -66,6 +66,26 @@ See [`openapi.yaml`](openapi.yaml) for the full REST API specification.
 - Notification Service: http://localhost:8084
 - RabbitMQ Management: http://localhost:15672
 
+## Data, Backup and Restore
+
+Orders, restaurants and menus are kept in PostgreSQL 16, in the Docker volume `postgres_data` (Docker Compose prefixes the volume name with the project name). `docker-compose down` keeps the volume; `docker-compose down -v` deletes it.
+
+The order service creates its tables with Flyway migrations (`order-service/src/main/resources/db/migration`); the inventory service creates its own tables at startup.
+
+Back up the database while the `postgres` service is running. The credentials come from the container's environment:
+
+```bash
+docker-compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' > backup.sql
+```
+
+Restore it with the services that use the database stopped. This replaces the dumped tables and their data:
+
+```bash
+docker-compose stop order-service inventory-service
+docker-compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backup.sql
+docker-compose start order-service inventory-service
+```
+
 ## Order Lifecycle
 
 ```
