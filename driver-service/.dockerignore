@@ -1,0 +1,7 @@
+driver
+bin
+vendor
+**/*.test
+**/*.out
+**/.env
+**/.env.*
