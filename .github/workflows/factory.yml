@@ -35,7 +35,7 @@ permissions: {}
 
 env:
   ENGINE: vb-nattamai/issue-foundry
-  ENGINE_REF: fbff2c690d6aaf39a5c66b4f30e665e1d15f9015
+  ENGINE_REF: a46a92e58243a2ea682bb55902f7cf0378157821
   FOUNDRY_REF: ${{ github.event.repository.default_branch || 'main' }}
   FOUNDRY_POLICY: ${{ vars.FOUNDRY_POLICY }} # a repository with one policy for many projects, see docs/policy.md
   FOUNDRY_POLICY_FILE: ../policy/policy.yaml
