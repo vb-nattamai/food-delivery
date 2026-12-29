@@ -199,6 +199,11 @@ async def reserve_stock(item_id: uuid.UUID, body: ReserveRequest, db: DbDep) -> 
         )
 
     try:
+        # The first load predates the lock: another request may have changed it.
+        await db.refresh(item)
+        if item.is_unlimited:
+            return {"reserved": True, "remaining": -1}
+
         if item.stock_quantity < body.quantity:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -234,6 +239,11 @@ async def release_stock(item_id: uuid.UUID, body: ReserveRequest, db: DbDep) -> 
             detail="Could not acquire stock lock — try again",
         )
     try:
+        # The first load predates the lock: another request may have changed it.
+        await db.refresh(item)
+        if item.is_unlimited:
+            return {"released": True, "remaining": -1}
+
         new_qty = item.stock_quantity + body.quantity
         await db.execute(
             update(MenuItem)
