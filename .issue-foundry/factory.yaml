@@ -37,8 +37,8 @@ library_scan: auto               # required: stop if new libraries can't be chec
 
 furnaces: 1                      # issues on the line at the same time
 recasts: 2                       # attempts to repair a cast before a person is asked
-fuel_usd: 0.8                    # model cost limit for one attempt at an issue
-fuel_usd_per_month: 1.6          # for all issues of this repository; 0: no limit. No attempt starts that might go over it
+fuel_usd: 1                      # model cost limit for one attempt at an issue
+fuel_usd_per_month: 5.5          # for all issues of this repository; 0: no limit. No attempt starts that might go over it
 agent_timeout_minutes: 20
 
 harness:                         # what runs the agents: claude, copilot, gemini, xai, openai
