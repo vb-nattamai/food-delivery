@@ -1,0 +1,92 @@
+# The commands that test your project. They must work in a clean copy of the repository, so they install what they need.
+# With several lines, put a line that has && in parentheses, or its failure can go unnoticed.
+checks: |
+  (cd driver-service && go vet ./... && go test ./... && go build -o /dev/null ./cmd/driver)
+  (cd inventory-service && python3.11 -m venv .venv && .venv/bin/pip install -q -r requirements.txt)
+  (cd inventory-service && .venv/bin/ruff check . && .venv/bin/mypy . --ignore-missing-imports && .venv/bin/python -m pytest -q)
+  (cd notification-service && npm ci --no-audit --no-fund && npm run lint && npm run typecheck && npm test)
+  (cd frontend && npm ci --no-audit --no-fund && npm run build)
+  (cd order-service && mvn -B -q verify)
+  (cd api-gateway && gradle --no-daemon test)
+checks_timeout_minutes: 15
+check_first: true                # run them before anything is built: if they fail already, stop and spend nothing
+
+# What the project is made of. Each profile brings coding standards for the agents and risk rules:
+# java-spring, kotlin-quarkus, node, react, angular, python, go, infrastructure
+profiles: ["java-spring", "go", "react", "python", "node"]
+
+theme: foundry                   # or plain: Backlog, Ready, In progress ...
+board: ""                        # name of the project board; empty: one for this repository, see docs/board.md
+target_branch: "main"            # where pull requests go, for example dev
+protected_paths:                 # agents never change these; workflows and .issue-foundry/ always count
+  - docker-compose.yml           # AGENTS.md asks for a review across services
+  - .env.example
+  - AGENTS.md
+  - CLAUDE.md
+  - agent-context.json
+  - .cursorrules
+  - system_prompt.md
+  - mcp.json
+  - AGENTIC_EVAL.md
+  - memory/**
+  - skills/**
+  - hooks/**
+reviewers: []                    # asked for medium and high risk
+secret_scan: auto                # required: stop if gitleaks isn't installed
+library_scan: auto               # required: stop if new libraries can't be checked for known security problems
+
+furnaces: 1                      # issues on the line at the same time
+recasts: 2                       # attempts to repair a cast before a person is asked
+fuel_usd: 0.8                    # model cost limit for one attempt at an issue
+fuel_usd_per_month: 1.6          # for all issues of this repository; 0: no limit. No attempt starts that might go over it
+agent_timeout_minutes: 20
+
+harness:                         # what runs the agents: claude, copilot, gemini, xai, openai
+  default: claude                # or your own, see docs/harnesses.md
+  # security: copilot            # per station: assay, blueprint, casting, code, security, privacy, design
+
+# harnesses:
+#   mine:                        # a program of your own
+#     command: [python3, .issue-foundry/harness.py]
+#     secrets: [MY_MODEL_KEY]    # what it gets; the workflow must pass it on too
+
+models: {}                       # per station, as above
+  # default: sonnet              # copilot: auto; gemini, xai and openai: always name one
+  # security: opus
+
+guides: {}                       # extra files a station must follow: your skills, style or design guides
+  # casting: [docs/python-style.md]
+  # design: [docs/design-guide.md]
+
+inspection:
+  code:
+    blocking: true
+  security:
+    blocking: true
+  privacy:                       # data protection: what happens to personal data
+    blocking: true
+    paths:                       # customers' names, phone numbers, addresses and drivers' positions
+      - notification-service/src/**
+      - order-service/src/main/**
+      - driver-service/cmd/**
+      - api-gateway/src/main/**
+      - frontend/src/**
+  design:
+    blocking: false
+    paths: ["frontend/src/**", "frontend/index.html"]
+
+merge:
+  auto_merge: off                # report: only say what it would merge; low: merge low risk by itself
+  method: squash
+  required_checks: ["Order Service", "Inventory Service", "Driver Service", "Notification Service", "API Gateway", "Frontend (React)"]
+  max_auto_merges_per_day: 5
+  high_risk_paths:
+    - "**/JwtAuthFilter.kt"
+    - "**/StripePaymentGateway.java"
+    - "**/OrderStatus.java"
+    - "**/migrations/**"
+    - docker-compose.yml
+  low_risk:                      # a change is low risk only if all of this holds
+    paths: []                    # nothing is low risk until you name paths, for example ["docs/**"]
+    max_lines: 100
+    max_files: 5

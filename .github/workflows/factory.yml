@@ -1,0 +1,279 @@
+# Secrets:
+#   What pays for the agents, one of:
+#     COPILOT_GITHUB_TOKEN   for the harness "copilot": a fine-grained token owned by your own account, with no repository
+#                            access and only the account permission "Copilot Requests"
+#     GEMINI_API_KEY, XAI_API_KEY or OPENAI_API_KEY
+#                            for the harness "gemini", "xai" or "openai"
+#     Anything else: see docs/harnesses.md
+#     ANTHROPIC_API_KEY      for the harness "claude"; or CLAUDE_CODE_OAUTH_TOKEN
+#   FOUNDRY_TOKEN            optional: a fine-grained token for this repository only, with read and write access to
+#                            contents and pull requests. With it, CI starts on the foundry's pull requests, and
+#                            express can merge.
+#   FOUNDRY_BOARD_TOKEN      optional: shows the issues on a GitHub project board too, see docs/board.md. Only steps
+#                            that run no agent and none of its code get it.
+#   FOUNDRY_POLICY_TOKEN     only if the shared policy is in a private repository: a token that can read it
+#   FOUNDRY_ENGINE_TOKEN     only while the issue-foundry repository is private: a token that can read it
+name: issue-foundry
+
+on:
+  issues:
+    types: [labeled]
+  pull_request_target: # runs this file from the default branch and never checks out the pull request
+    types: [closed]
+  workflow_run: # express merges as soon as your CI passes; this never checks out the pull request either
+    workflows: ["CI"] # the name of your CI workflow
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      command:
+        type: choice
+        options: [foreman, setup, run]
+        default: foreman
+      issue:
+        description: Issue number, for "run"
+        type: string
+
+permissions: {}
+
+env:
+  ENGINE: vb-nattamai/issue-foundry
+  ENGINE_REF: 8341b88b470053be139a6e0cf8dd118a651f66c4
+  FOUNDRY_REF: ${{ github.event.repository.default_branch || 'main' }}
+  FOUNDRY_POLICY: ${{ vars.FOUNDRY_POLICY }} # a repository with one policy for many projects, see docs/policy.md
+  FOUNDRY_POLICY_FILE: ../policy/policy.yaml
+
+defaults:
+  run:
+    shell: bash
+    working-directory: project
+
+jobs:
+  line:
+    name: Line
+    # "foundry:loading-bay" is the start label of the foundry theme; the plain theme uses "foundry:ready".
+    if: >-
+      (github.event_name == 'issues' && github.event.label.name == 'foundry:loading-bay')
+      || (github.event_name == 'workflow_dispatch' && inputs.command == 'run')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: foundry-line-${{ github.event.issue.number || inputs.issue }}
+    permissions:
+      actions: read # when a run was started by hand
+      contents: read
+      issues: write
+      pull-requests: read
+    outputs:
+      outcome: ${{ steps.run.outputs.outcome }}
+      board: ${{ steps.board.outputs.wanted }}
+    env:
+      ISSUE: ${{ github.event.issue.number || inputs.issue }}
+      PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}/engine/lib
+    steps:
+      - &project
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: project
+          fetch-depth: 0
+          persist-credentials: false
+      - &engine
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.ENGINE }}
+          ref: ${{ env.ENGINE_REF }}
+          token: ${{ secrets.FOUNDRY_ENGINE_TOKEN || github.token }}
+          path: engine
+          persist-credentials: false
+      - &engine-needs
+        name: Install what the engine needs
+        run: >-
+          python3 -m pip install --quiet --target ../engine/lib --only-binary :all: --require-hashes --requirement ../engine/requirements.txt
+      - &policy
+        if: env.FOUNDRY_POLICY != ''
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.FOUNDRY_POLICY }}
+          ref: ${{ vars.FOUNDRY_POLICY_REF }}
+          token: ${{ secrets.FOUNDRY_POLICY_TOKEN || github.token }}
+          path: policy
+          persist-credentials: false
+
+      # Before anything else runs on this machine: this step's token can do more than the others.
+      - id: board
+        name: Move the card
+        run: |
+          python3 -P -m issue_foundry board --starting "$ISSUE"
+          echo "wanted=$([ -n "$FOUNDRY_BOARD_TOKEN" ] && echo true)" >> "$GITHUB_OUTPUT"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FOUNDRY_BOARD_TOKEN: ${{ secrets.FOUNDRY_BOARD_TOKEN }}
+
+      # The versions that ci.yml uses. The engine keeps the machine's own Python.
+      - id: python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+          update-environment: false
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: "8.7"
+          cache-disabled: true
+      - name: Java 21, Gradle 8.7 and Python 3.11 for the checks
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo ln -s "$PYTHON" /usr/local/bin/python3.11
+          sudo cp -r "$(dirname "$(dirname "$(readlink -f "$(command -v gradle)")")")" /opt/gradle-8.7
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          printf '%s\n' "$JAVA_HOME_21_X64/bin" /opt/gradle-8.7/bin >> "$GITHUB_PATH"
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+
+      - name: Install the tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --global --silent @anthropic-ai/claude-code@2.1.358 @github/copilot@1.0.129 # all but the harness "claude" use Copilot CLI
+          curl -fsSLo gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum --check
+          sudo tar -xzf gitleaks.tar.gz -C /usr/local/bin gitleaks
+          curl -fsSLo osv-scanner https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          echo "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f  osv-scanner" | sha256sum --check
+          sudo install -m 755 osv-scanner /usr/local/bin/osv-scanner
+      - name: Create the user that runs the checks
+        run: sudo useradd --create-home foundry-checks
+
+      - id: run
+        run: python3 -P -m issue_foundry run --issue "$ISSUE" >> "$GITHUB_OUTPUT"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Only the secrets that exist are passed on. Add the ones a harness of your own needs.
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          COPILOT_PROVIDER_BASE_URL: ${{ vars.COPILOT_PROVIDER_BASE_URL }}
+          COPILOT_PROVIDER_TYPE: ${{ vars.COPILOT_PROVIDER_TYPE }}
+          COPILOT_PROVIDER_WIRE_API: ${{ vars.COPILOT_PROVIDER_WIRE_API }}
+          COPILOT_PROVIDER_API_KEY: ${{ secrets.COPILOT_PROVIDER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FOUNDRY_CHECKS_USER: foundry-checks
+
+      - if: failure() || cancelled()
+        run: python3 -P -m issue_foundry rescue --issue "$ISSUE"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: logbook
+          path: project/.issue-foundry/logbook
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 90
+      - if: steps.run.outputs.outcome == 'ready'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: change
+          path: project/.issue-foundry/out
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: line
+    if: needs.line.outputs.outcome == 'ready'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      checks: write
+    env:
+      PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}/engine/lib
+    steps:
+      - *project
+      - *engine
+      - *engine-needs
+      - *policy
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: change
+          path: project/.issue-foundry/out
+      - run: python3 -P -m issue_foundry publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FOUNDRY_TOKEN: ${{ secrets.FOUNDRY_TOKEN }}
+      - if: failure() || cancelled()
+        run: python3 -P -m issue_foundry rescue --issue "$ISSUE"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+
+  board:
+    name: Board
+    needs: [line, publish]
+    if: always() && needs.line.outputs.board == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    env:
+      PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}/engine/lib
+    steps:
+      - *project
+      - *engine
+      - *engine-needs
+      - name: Move the card
+        run: python3 -P -m issue_foundry board
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FOUNDRY_BOARD_TOKEN: ${{ secrets.FOUNDRY_BOARD_TOKEN }}
+
+  foreman:
+    name: Foreman
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'pull_request_target'
+      || (github.event_name == 'workflow_dispatch' && inputs.command != 'run')
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && startsWith(github.event.workflow_run.head_branch, 'foundry/issue-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: foundry-foreman
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      actions: write
+    env:
+      PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}/engine/lib
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - *project
+      - *engine
+      - *engine-needs
+      - *policy
+      - if: inputs.command == 'setup'
+        run: python3 -P -m issue_foundry setup
+        env:
+          FOUNDRY_BOARD_TOKEN: ${{ secrets.FOUNDRY_BOARD_TOKEN }}
+      - if: github.event_name == 'pull_request_target'
+        run: python3 -P -m issue_foundry sync --pr "$PR"
+        env:
+          PR: ${{ github.event.pull_request.number }}
+      - run: python3 -P -m issue_foundry foreman
+      - run: python3 -P -m issue_foundry express
+        env:
+          FOUNDRY_TOKEN: ${{ secrets.FOUNDRY_TOKEN }}
+      - name: Move the card
+        run: python3 -P -m issue_foundry board
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FOUNDRY_BOARD_TOKEN: ${{ secrets.FOUNDRY_BOARD_TOKEN }}
