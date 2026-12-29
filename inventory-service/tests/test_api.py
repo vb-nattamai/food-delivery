@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.engine import make_url
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -96,6 +97,78 @@ def client(mock_session):
             yield c
 
     main.app.dependency_overrides.clear()
+
+
+# ─── Settings ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (
+            "postgresql://user:pw@db:5432/food",
+            "postgresql+asyncpg://user:pw@db:5432/food",
+        ),
+        (
+            "postgres://user:pw@db:5432/food",
+            "postgresql+asyncpg://user:pw@db:5432/food",
+        ),
+        (
+            "postgresql+asyncpg://user:pw@db:5432/food",
+            "postgresql+asyncpg://user:pw@db:5432/food",
+        ),
+        (
+            "postgresql+psycopg2://user:pw@db/food",
+            "postgresql+psycopg2://user:pw@db/food",
+        ),
+        ("sqlite+aiosqlite:///./test.db", "sqlite+aiosqlite:///./test.db"),
+        # Only the leading prefix is replaced, never text inside the password.
+        (
+            "postgresql://user:postgres://@db/food",
+            "postgresql+asyncpg://user:postgres://@db/food",
+        ),
+        (
+            "postgres://user:postgresql://@db/food",
+            "postgresql+asyncpg://user:postgresql://@db/food",
+        ),
+    ],
+)
+def test_settings_database_url(given, expected):
+    import main  # noqa: PLC0415
+
+    assert main.Settings(database_url=given).database_url == expected
+
+
+def test_settings_database_url_keeps_special_character_password():
+    import main  # noqa: PLC0415
+
+    url = main.Settings(
+        database_url="postgresql://user:p%40ss%3Aw%2Frd%23!$@db:5432/food"
+    ).database_url
+
+    assert url == "postgresql+asyncpg://user:p%40ss%3Aw%2Frd%23!$@db:5432/food"
+    parsed = make_url(url)
+    assert parsed.password == "p@ss:w/rd#!$"
+    assert parsed.host == "db"
+    assert parsed.database == "food"
+
+
+def test_settings_database_url_from_environment(monkeypatch):
+    import main  # noqa: PLC0415
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@db:5432/food")
+
+    assert main.Settings().database_url == "postgresql+asyncpg://user:pw@db:5432/food"
+
+
+def test_settings_database_url_default(monkeypatch, tmp_path):
+    import main  # noqa: PLC0415
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.chdir(tmp_path)  # no .env file here
+
+    assert main.Settings().database_url == (
+        "postgresql+asyncpg://fooddelivery:changeme@localhost/fooddelivery"
+    )
 
 
 # ─── Health ───────────────────────────────────────────────────────────────────
