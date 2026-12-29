@@ -199,6 +199,11 @@ async def reserve_stock(item_id: uuid.UUID, body: ReserveRequest, db: DbDep) -> 
         )
 
     try:
+        # The row was read before the lock was acquired; another request may
+        # have committed a reservation in between. Re-read inside the critical
+        # section so the check sees the live quantity.
+        await db.refresh(item)
+
         if item.stock_quantity < body.quantity:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -206,11 +211,18 @@ async def reserve_stock(item_id: uuid.UUID, body: ReserveRequest, db: DbDep) -> 
             )
 
         new_qty = item.stock_quantity - body.quantity
-        await db.execute(
+        result = await db.execute(
             update(MenuItem)
-            .where(MenuItem.id == item_id)
+            .where(MenuItem.id == item_id, MenuItem.stock_quantity >= body.quantity)
             .values(stock_quantity=new_qty, available=new_qty > 0)
         )
+        if result.rowcount == 0:
+            # The conditional UPDATE is the last line of defence: the row no
+            # longer satisfies stock >= quantity, so this reservation loses.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Insufficient stock: available={item.stock_quantity}, requested={body.quantity}",
+            )
         await db.commit()
         return {"reserved": True, "remaining": new_qty}
     finally:

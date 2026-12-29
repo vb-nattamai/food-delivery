@@ -254,3 +254,65 @@ def test_release_finite_stock(client, mock_session):
     data = resp.json()
     assert data["released"] is True
     assert data["remaining"] == 8
+
+
+# --- Oversell race (issue #17) ------------------------------------------------
+
+
+def test_reserve__concurrent_last_unit_not_oversold(client):
+    """Two concurrent reservations of the last unit: exactly one succeeds.
+
+    Both requests read the item BEFORE the lock (the race from issue #17), so
+    the second request's session holds a stale snapshot. The conditional
+    UPDATE + in-lock re-read must make the second request a 409, not a sale.
+    """
+    import main  # noqa: PLC0415
+
+    shared = {"qty": 1}  # the database's live row
+
+    def make_item():
+        item = _make_menu_item(stock_quantity=shared["qty"])
+        return item
+
+    def make_session(stale_qty):
+        """A session whose first read sees the pre-commit snapshot."""
+        s = AsyncMock()
+        s.commit = AsyncMock()
+        item = _make_menu_item(stock_quantity=stale_qty)
+        s.get.return_value = item
+
+        async def _refresh(obj, *a, **k):
+            obj.stock_quantity = shared["qty"]  # re-read from the database
+
+        s.refresh = AsyncMock(side_effect=_refresh)
+
+        def _execute(stmt, *a, **k):
+            params = stmt.compile().params
+            shared["qty"] = params["stock_quantity"]  # the row is updated
+            result = MagicMock()
+            result.rowcount = 1
+            return result
+
+        s.execute = AsyncMock(side_effect=_execute)
+        return s
+
+    sessions = [make_session(shared["qty"]), make_session(shared["qty"])]
+    calls = {"n": 0}
+
+    async def _override_get_db():
+        # Each request gets its own session; both first-reads happened before
+        # either commit (that is the race window).
+        yield sessions[calls["n"]]
+        calls["n"] += 1
+
+    main.app.dependency_overrides[main.get_db] = _override_get_db
+    main.redis_client = client.mock_redis  # type: ignore[attr-defined]
+
+    item_id = sessions[0].get.return_value.id
+    first = client.post(f"/menu-items/{item_id}/reserve", json={"quantity": 1})
+    second = client.post(f"/menu-items/{item_id}/reserve", json={"quantity": 1})
+
+    assert first.status_code == 200
+    assert first.json()["reserved"] is True
+    assert second.status_code == 409, f"oversold! second={second.status_code} {second.json()}"
+    assert shared["qty"] == 0, f"stock must never go negative, is {shared['qty']}"
