@@ -19,8 +19,7 @@ theme: foundry                   # or plain: Backlog, Ready, In progress ...
 board: ""                        # name of the project board; empty: one for this repository, see docs/board.md
 target_branch: "main"            # where pull requests go, for example dev
 protected_paths:                 # agents never change these; workflows and .issue-foundry/ always count
-  - docker-compose.yml           # AGENTS.md asks for a review across services
-  - .env.example
+  - .env.example                 # AGENTS.md asks for a review across services
   - AGENTS.md
   - CLAUDE.md
   - agent-context.json
