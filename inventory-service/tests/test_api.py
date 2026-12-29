@@ -45,6 +45,22 @@ def _make_restaurant():
     return r
 
 
+def _change_stock_while_locking(client, mock_session, item, new_stock: int) -> None:
+    """Change the database stock as the lock is taken; only a later refresh sees it."""
+    database = {"stock_quantity": item.stock_quantity}
+
+    async def _set(*args, **kwargs):
+        database["stock_quantity"] = new_stock
+        return True
+
+    async def _refresh(obj):
+        obj.stock_quantity = database["stock_quantity"]
+        obj.is_unlimited = database["stock_quantity"] == -1
+
+    client.mock_redis.set.side_effect = _set
+    mock_session.refresh.side_effect = _refresh
+
+
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
 
 @pytest.fixture()
@@ -224,6 +240,112 @@ def test_reserve_insufficient_stock(client, mock_session):
     assert "insufficient" in resp.json()["detail"].lower()
 
 
+def test_reserve_honours_stock_sold_while_waiting_for_lock(client, mock_session):
+    item = _make_menu_item(stock_quantity=1)
+    mock_session.get.return_value = item
+    _change_stock_while_locking(client, mock_session, item, new_stock=0)
+
+    resp = client.post(f"/menu-items/{item.id}/reserve", json={"quantity": 1})
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "Insufficient stock: available=0, requested=1"
+    mock_session.execute.assert_not_awaited()
+    mock_session.commit.assert_not_awaited()
+    client.mock_redis.delete.assert_awaited_once_with(f"lock:stock:{item.id}")
+
+
+def test_reserve_computes_remaining_from_stock_read_after_lock(client, mock_session):
+    item = _make_menu_item(stock_quantity=10)
+    mock_session.get.return_value = item
+    _change_stock_while_locking(client, mock_session, item, new_stock=4)
+
+    resp = client.post(f"/menu-items/{item.id}/reserve", json={"quantity": 3})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"reserved": True, "remaining": 1}
+
+
+def test_reserve_last_item_is_sold_only_once(client, mock_session):
+    first = _make_menu_item(stock_quantity=1)
+    second = _make_menu_item(stock_quantity=1)  # loaded before the first commit
+    second.id = first.id
+    mock_session.get.side_effect = [first, second]
+    database = {"stock_quantity": 1}
+
+    async def _refresh(obj):
+        obj.stock_quantity = database["stock_quantity"]
+
+    async def _commit():
+        database["stock_quantity"] = 0
+
+    mock_session.refresh.side_effect = _refresh
+    mock_session.commit.side_effect = _commit
+
+    first_resp = client.post(f"/menu-items/{first.id}/reserve", json={"quantity": 1})
+    second_resp = client.post(f"/menu-items/{first.id}/reserve", json={"quantity": 1})
+
+    assert first_resp.status_code == 200
+    assert first_resp.json() == {"reserved": True, "remaining": 0}
+    assert second_resp.status_code == 409
+
+
+def test_reserve_item_turned_unlimited_while_waiting(client, mock_session):
+    item = _make_menu_item(stock_quantity=5)
+    mock_session.get.return_value = item
+    _change_stock_while_locking(client, mock_session, item, new_stock=-1)
+
+    resp = client.post(f"/menu-items/{item.id}/reserve", json={"quantity": 1})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"reserved": True, "remaining": -1}
+    mock_session.execute.assert_not_awaited()
+    mock_session.commit.assert_not_awaited()
+    client.mock_redis.delete.assert_awaited_once_with(f"lock:stock:{item.id}")
+
+
+@pytest.mark.parametrize("action", ["reserve", "release"])
+def test_unlimited_item_skips_lock_and_reread(client, mock_session, action):
+    item = _make_menu_item(stock_quantity=-1)
+    mock_session.get.return_value = item
+
+    resp = client.post(f"/menu-items/{item.id}/{action}", json={"quantity": 1})
+
+    assert resp.status_code == 200
+    assert resp.json()["remaining"] == -1
+    client.mock_redis.set.assert_not_awaited()
+    mock_session.refresh.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["reserve", "release"])
+def test_failed_reread_releases_lock(client, mock_session, action):
+    item = _make_menu_item(stock_quantity=5)
+    mock_session.get.return_value = item
+    mock_session.refresh.side_effect = RuntimeError("database unavailable")
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        client.post(f"/menu-items/{item.id}/{action}", json={"quantity": 1})
+
+    mock_session.commit.assert_not_awaited()
+    client.mock_redis.delete.assert_awaited_once_with(f"lock:stock:{item.id}")
+
+
+@pytest.mark.parametrize("action", ["reserve", "release"])
+def test_lock_unavailable_returns_503(client, mock_session, monkeypatch, action):
+    import main  # noqa: PLC0415
+
+    monkeypatch.setattr(main, "LOCK_RETRY_INTERVAL", 0)
+    item = _make_menu_item(stock_quantity=5)
+    mock_session.get.return_value = item
+    client.mock_redis.set.return_value = None
+
+    resp = client.post(f"/menu-items/{item.id}/{action}", json={"quantity": 1})
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Could not acquire stock lock — try again"
+    mock_session.refresh.assert_not_awaited()
+    mock_session.execute.assert_not_awaited()
+
+
 # ─── Stock release ────────────────────────────────────────────────────────────
 
 def test_release_item_not_found(client):
@@ -254,3 +376,29 @@ def test_release_finite_stock(client, mock_session):
     data = resp.json()
     assert data["released"] is True
     assert data["remaining"] == 8
+
+
+def test_release_adds_to_stock_read_after_lock(client, mock_session):
+    item = _make_menu_item(stock_quantity=5)
+    mock_session.get.return_value = item
+    _change_stock_while_locking(client, mock_session, item, new_stock=2)
+
+    resp = client.post(f"/menu-items/{item.id}/release", json={"quantity": 3})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"released": True, "remaining": 5}
+    client.mock_redis.delete.assert_awaited_once_with(f"lock:stock:{item.id}")
+
+
+def test_release_item_turned_unlimited_while_waiting(client, mock_session):
+    item = _make_menu_item(stock_quantity=5)
+    mock_session.get.return_value = item
+    _change_stock_while_locking(client, mock_session, item, new_stock=-1)
+
+    resp = client.post(f"/menu-items/{item.id}/release", json={"quantity": 3})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"released": True, "remaining": -1}
+    mock_session.execute.assert_not_awaited()
+    mock_session.commit.assert_not_awaited()
+    client.mock_redis.delete.assert_awaited_once_with(f"lock:stock:{item.id}")
