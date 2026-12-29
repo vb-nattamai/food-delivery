@@ -54,7 +54,8 @@ class DataSourceConfigurationTest {
                 .withPropertyValues("spring.profiles.active=test")
                 .run(context -> {
                     DataSourceProperties properties = context.getBean(DataSourceProperties.class);
-                    assertThat(properties.getUrl()).isEqualTo("jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1");
+                    assertThat(properties.getUrl()).isEqualTo(
+                            "jdbc:h2:mem:testdb;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
                     assertThat(properties.determineDriverClassName()).isEqualTo("org.h2.Driver");
                 });
     }
